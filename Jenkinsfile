@@ -12,9 +12,21 @@ pipeline {
             }
         }
 
-        stage('Build and Test') {
+        stage('Compile') {
             steps {
-                sh 'mvn clean package'
+                sh 'mvn clean compile'
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'mvn test'
+            }
+        }
+
+        stage('Package') {
+            steps {
+                sh 'mvn package'
             }
         }
     }
@@ -26,6 +38,14 @@ pipeline {
 
             archiveArtifacts artifacts: '**/target/*.jar',
                              allowEmptyArchive: true
+        }
+
+        success {
+            echo 'Pipeline completed successfully!'
+        }
+
+        failure {
+            echo 'Pipeline failed. Please check the console output.'
         }
     }
 }
