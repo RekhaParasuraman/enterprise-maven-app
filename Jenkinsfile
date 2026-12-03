@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -29,6 +30,12 @@ pipeline {
                 sh 'mvn package'
             }
         }
+
+        stage('Docker Build') {
+            steps {
+                sh 'docker build -t payment-service:1.0 .'
+            }
+        }
     }
 
     post {
@@ -38,14 +45,16 @@ pipeline {
 
             archiveArtifacts artifacts: '**/target/*.jar',
                              allowEmptyArchive: true
+
+            echo 'Pipeline execution completed.'
         }
 
         success {
-            echo 'Pipeline completed successfully!'
+            echo 'SUCCESS: All pipeline stages completed!'
         }
 
         failure {
-            echo 'Pipeline failed. Please check the console output.'
+            echo 'FAILURE: Please check the Jenkins console output.'
         }
     }
 }
