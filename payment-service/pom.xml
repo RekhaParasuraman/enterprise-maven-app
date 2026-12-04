@@ -1,3 +1,4 @@
+
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -13,12 +14,21 @@
     </parent>
 
     <artifactId>payment-service</artifactId>
-<dependencies>
-    <dependency>
-        <groupId>com.example</groupId>
-        <artifactId>common-library</artifactId>
-        <version>${project.version}</version>
-    </dependency>
-</dependencies>
+
+    <dependencies>
+        <!-- Internal dependency -->
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>common-library</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <!-- JUnit test dependency -->
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
 
 </project>
