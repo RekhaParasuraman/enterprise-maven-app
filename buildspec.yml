@@ -1,0 +1,37 @@
+
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      java: corretto17
+    commands:
+      - echo Installing build dependencies
+      - mvn -version
+
+  pre_build:
+    commands:
+      - echo Starting Maven build
+
+  build:
+    commands:
+      - mvn -B clean test package
+
+  post_build:
+    commands:
+      - echo Preparing deployment artifacts
+      - mkdir -p dist/scripts
+      - cp payment-service/target/payment-service-1.0-SNAPSHOT.jar dist/app.jar
+      - cp appspec.yml dist/
+      - cp scripts/*.sh dist/scripts/
+      - chmod +x dist/scripts/*.sh
+      - echo Build completed
+
+artifacts:
+  base-directory: dist
+  files:
+    - '**/*'
+
+cache:
+  paths:
+    - '/root/.m2/**/*'
