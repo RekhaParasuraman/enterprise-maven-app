@@ -1,0 +1,243 @@
+
+name: Assignment 6 - End-to-End Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      simulate_critical:
+        description: Simulate a critical vulnerability to test the security gate
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_ACCOUNT_ID: "847564369460"
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  S3_BUCKET: ${{ vars.S3_BUCKET }}
+  AUDIT_TABLE: ${{ vars.AUDIT_TABLE }}
+  SIMULATE_CRITICAL: ${{ github.event.inputs.simulate_critical || 'false' }}
+
+jobs:
+  assignment6-pipeline:
+    name: Build, Scan and Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Start pipeline timer
+        run: |
+          echo "PIPELINE_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "DEPLOYMENT_STATUS=NOT_STARTED" >> "$GITHUB_ENV"
+
+      # Stage 1 - Linting and Unit Testing
+      - name: Stage 1 - Maven build and tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run Maven tests
+        run: mvn -B -pl payment-service -am clean verify
+
+      # AWS authentication using GitHub OIDC
+      - name: Configure AWS credentials
+        id: aws-auth
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Stage 2 - Build, Push and Scan
+      - name: Stage 2 - Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS \
+            --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+      - name: Build and push Docker image
+        id: image
+        run: |
+          IMAGE_TAG="${GITHUB_SHA}-${GITHUB_RUN_ID}"
+          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          docker buildx build \
+            --provenance=false \
+            --sbom=false \
+            --load \
+            -t "$IMAGE_URI" .
+
+          docker push "$IMAGE_URI"
+
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
+
+      - name: Wait for ECR image scan
+        run: |
+          STATUS=""
+
+          for attempt in {1..30}; do
+            STATUS=$(aws ecr describe-image-scan-findings \
+              --repository-name "$ECR_REPOSITORY" \
+              --image-id imageTag="${IMAGE_URI##*:}" \
+              --query 'imageScanStatus.status' \
+              --output text 2>/tmp/ecr-scan-error) || STATUS="NOT_READY"
+
+            echo "ECR scan status: $STATUS"
+
+            if [ "$STATUS" = "COMPLETE" ]; then
+              break
+            fi
+
+            if [ "$STATUS" = "FAILED" ]; then
+              cat /tmp/ecr-scan-error
+              echo "DEPLOYMENT_STATUS=SCAN_FAILED" >> "$GITHUB_ENV"
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          if [ "$STATUS" != "COMPLETE" ]; then
+            cat /tmp/ecr-scan-error
+            echo "DEPLOYMENT_STATUS=SCAN_TIMEOUT" >> "$GITHUB_ENV"
+            echo "ECR scan did not complete in time."
+            exit 1
+          fi
+
+      - name: Critical vulnerability security gate
+        run: |
+          CRITICAL=$(aws ecr describe-image-scan-findings \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-id imageTag="${IMAGE_URI##*:}" \
+            --query 'imageScanFindings.findingSeverityCounts.CRITICAL' \
+            --output text)
+
+          CRITICAL=${CRITICAL:-0}
+          echo "Critical vulnerabilities found: $CRITICAL"
+
+          if [ "$SIMULATE_CRITICAL" = "true" ]; then
+            echo "DEPLOYMENT_STATUS=BLOCKED_SIMULATION" >> "$GITHUB_ENV"
+            echo "Simulated critical vulnerability detected. Deployment blocked."
+            exit 1
+          fi
+
+          if [ "$CRITICAL" != "None" ] && [ "$CRITICAL" -gt 0 ]; then
+            echo "DEPLOYMENT_STATUS=BLOCKED_BY_SCAN" >> "$GITHUB_ENV"
+            echo "Critical vulnerabilities detected. Deployment blocked."
+            exit 1
+          fi
+
+          echo "Security gate passed."
+
+      # Stage 3 - Infrastructure
+      - name: Stage 3 - Provision infrastructure with CloudFormation
+        run: |
+          aws cloudformation deploy \
+            --stack-name assignment6-infrastructure \
+            --template-file assignment6-infrastructure.yaml \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset
+
+      # Stage 4 - CodeDeploy
+      - name: Prepare CodeDeploy deployment bundle
+        run: |
+          mkdir -p deployment/scripts
+
+          cp appspec-docker.yml deployment/appspec.yml
+          cp scripts/stop_container.sh deployment/scripts/
+          cp scripts/start_container.sh deployment/scripts/
+          cp scripts/validate_container.sh deployment/scripts/
+
+          chmod +x deployment/scripts/*.sh
+
+          echo "$IMAGE_URI" > deployment/image-uri.txt
+
+          cd deployment
+          zip -qr ../deployment.zip .
+
+      - name: Upload deployment bundle to S3
+        run: |
+          S3_KEY="assignment6/${GITHUB_SHA}-${GITHUB_RUN_ID}/deployment.zip"
+
+          aws s3 cp deployment.zip "s3://$S3_BUCKET/$S3_KEY"
+
+          echo "S3_KEY=$S3_KEY" >> "$GITHUB_ENV"
+
+      - name: Create CodeDeploy deployment
+        id: deploy
+        run: |
+          echo "DEPLOYMENT_STATUS=IN_PROGRESS" >> "$GITHUB_ENV"
+
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name assignment5-native-pipeline-application \
+            --deployment-group-name assignment5-native-pipeline-deployment-group \
+            --s3-location bucket="$S3_BUCKET",key="$S3_KEY",bundleType=zip \
+            --description "Assignment 6 deployment for commit $GITHUB_SHA" \
+            --query deploymentId \
+            --output text)
+
+          echo "DEPLOYMENT_ID=$DEPLOYMENT_ID" >> "$GITHUB_ENV"
+          echo "Deployment ID: $DEPLOYMENT_ID"
+
+          for attempt in {1..60}; do
+            STATUS=$(aws deploy get-deployment \
+              --deployment-id "$DEPLOYMENT_ID" \
+              --query 'deploymentInfo.status' \
+              --output text)
+
+            echo "CodeDeploy status: $STATUS"
+
+            if [ "$STATUS" = "Succeeded" ]; then
+              echo "DEPLOYMENT_STATUS=SUCCEEDED" >> "$GITHUB_ENV"
+              exit 0
+            fi
+
+            if [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Stopped" ]; then
+              echo "DEPLOYMENT_STATUS=$STATUS" >> "$GITHUB_ENV"
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "DEPLOYMENT_STATUS=TIMEOUT" >> "$GITHUB_ENV"
+          echo "Deployment timed out."
+          exit 1
+
+      # Audit logging
+      - name: Record deployment audit log
+        if: always() && steps.aws-auth.outcome == 'success'
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          DEPLOYER: ${{ github.actor }}
+        run: |
+          END_TIME=$(date +%s)
+          BUILD_DURATION=$((END_TIME - PIPELINE_START))
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          AUDIT_ID="${DEPLOYMENT_ID:-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}"
+          STATUS="${DEPLOYMENT_STATUS:-UNKNOWN}"
+
+          aws dynamodb put-item \
+            --table-name "$AUDIT_TABLE" \
+            --item "{
+              \"DeploymentId\": {\"S\": \"$AUDIT_ID\"},
+              \"CommitSHA\": {\"S\": \"$COMMIT_SHA\"},
+              \"Deployer\": {\"S\": \"$DEPLOYER\"},
+              \"Timestamp\": {\"S\": \"$TIMESTAMP\"},
+              \"BuildDurationSeconds\": {\"N\": \"$BUILD_DURATION\"},
+              \"DeploymentStatus\": {\"S\": \"$STATUS\"},
+              \"ImageURI\": {\"S\": \"${IMAGE_URI:-not-built}\"}
+            }"
+
+          echo "Audit record saved: $AUDIT_ID"
